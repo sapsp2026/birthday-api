@@ -1,14 +1,14 @@
-
 import express from "express";
 import pino from "pino";
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestWaWebVersion
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  Browsers
 } from "@whiskeysockets/baileys";
 
 import fs from "node:fs/promises";
-import path from "node:path";
 
 const app = express();
 
@@ -45,15 +45,14 @@ let sock = null;
 let isConnected = false;
 let connectionPromise = null;
 let reconnectTimer = null;
+let pairingTimer = null;
+let pairingRequestedForSocket = false;
 let stopping = false;
 let reconnectAttempts = 0;
 
 // --------------------------------------------------
 // UTILITI
 // --------------------------------------------------
-
-const delay = ms =>
-  new Promise(resolve => setTimeout(resolve, ms));
 
 function isAuthorized(req) {
   if (!API_SECRET) {
@@ -116,20 +115,78 @@ function getImageMimeType(contentType = "") {
     .toLowerCase();
 }
 
+function clearTimers() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  if (pairingTimer) {
+    clearTimeout(pairingTimer);
+    pairingTimer = null;
+  }
+}
+
+async function resolveWaVersion() {
+  try {
+    const waWeb = await fetchLatestWaWebVersion();
+    if (
+      Array.isArray(waWeb?.version) &&
+      waWeb.version.length === 3 &&
+      waWeb.version.every(Number.isInteger)
+    ) {
+      if (waWeb.error) {
+        console.warn(
+          "Amaran fetchLatestWaWebVersion:",
+          waWeb.error.message || waWeb.error
+        );
+      }
+      return {
+        version: waWeb.version,
+        source: "fetchLatestWaWebVersion",
+        isLatest: waWeb.isLatest
+      };
+    }
+  } catch (err) {
+    console.warn(
+      "fetchLatestWaWebVersion gagal, beralih ke fetchLatestBaileysVersion:",
+      err.message
+    );
+  }
+
+  const baileysVer = await fetchLatestBaileysVersion();
+  if (
+    Array.isArray(baileysVer?.version) &&
+    baileysVer.version.length === 3 &&
+    baileysVer.version.every(Number.isInteger)
+  ) {
+    return {
+      version: baileysVer.version,
+      source: "fetchLatestBaileysVersion",
+      isLatest: baileysVer.isLatest
+    };
+  }
+
+  throw new Error("Versi WhatsApp Web tidak sah.");
+}
+
 // --------------------------------------------------
 // SAMBUNGAN SEMULA
 // --------------------------------------------------
 
-function scheduleReconnect() {
+function scheduleReconnect(customDelayMs = null) {
   if (stopping || reconnectTimer) return;
 
   reconnectAttempts++;
 
-  // Jarak percubaan: 10, 20, 40, 60 saat
-  const waitTime = Math.min(
-    10000 * Math.pow(2, reconnectAttempts - 1),
-    60000
-  );
+  // Jarak percubaan: 10, 20, 40, 60 saat (atau nilai tersuai)
+  const waitTime =
+    typeof customDelayMs === "number"
+      ? customDelayMs
+      : Math.min(
+          10000 * Math.pow(2, reconnectAttempts - 1),
+          60000
+        );
 
   console.log(
     `WhatsApp akan cuba sambung semula dalam ${waitTime / 1000} saat.`
@@ -160,7 +217,6 @@ function scheduleReconnect() {
 async function startBot() {
   if (stopping) return;
 
-  // Elakkan sambungan berganda
   if (isConnected && sock) return;
 
   if (sock || connectionPromise) {
@@ -168,55 +224,29 @@ async function startBot() {
   }
 
   connectionPromise = (async () => {
+    console.log("Memulakan sambungan WhatsApp...");
 
-    console.log(
-      "Memulakan sambungan WhatsApp..."
-    );
-
-    await fs.mkdir(
-      AUTH_DIR,
-      { recursive: true }
-    );
+    await fs.mkdir(AUTH_DIR, { recursive: true });
 
     const { state, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
-    // ----------------------------------------------
-    // DAPATKAN VERSI WHATSAPP WEB TERKINI
-    // ----------------------------------------------
+    console.log("Menyemak versi WhatsApp Web...");
+
+    const { version, source, isLatest } =
+      await resolveWaVersion();
 
     console.log(
-      "Menyemak versi WhatsApp Web..."
+      `Versi WhatsApp: ${version.join(".")} (${source}, isLatest=${isLatest})`
     );
 
-    const waVersion =
-      await fetchLatestWaWebVersion();
-
-    const version = waVersion?.version;
-
-    if (
-      !Array.isArray(version) ||
-      version.length !== 3 ||
-      !version.every(Number.isInteger)
-    ) {
-      throw new Error(
-        "Versi WhatsApp Web tidak sah."
-      );
-    }
-
-    console.log(
-      "Versi WhatsApp Web:",
-      version.join(".")
-    );
-
-    // ----------------------------------------------
-    // BINA SOCKET
-    // ----------------------------------------------
+    pairingRequestedForSocket = false;
 
     const socket = makeWASocket({
       version,
       auth: state,
       logger,
+      browser: Browsers.ubuntu("Chrome"),
       markOnlineOnConnect: false,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
@@ -225,19 +255,11 @@ async function startBot() {
 
     sock = socket;
 
-    socket.ev.on(
-      "creds.update",
-      saveCreds
-    );
-
-    // ----------------------------------------------
-    // STATUS SAMBUNGAN
-    // ----------------------------------------------
+    socket.ev.on("creds.update", saveCreds);
 
     socket.ev.on(
       "connection.update",
       async update => {
-
         const {
           connection,
           lastDisconnect
@@ -249,10 +271,6 @@ async function startBot() {
           );
         }
 
-        // ------------------------------------------
-        // BERJAYA DISAMBUNGKAN
-        // ------------------------------------------
-
         if (connection === "open") {
           isConnected = true;
           reconnectAttempts = 0;
@@ -262,25 +280,31 @@ async function startBot() {
             reconnectTimer = null;
           }
 
+          if (pairingTimer) {
+            clearTimeout(pairingTimer);
+            pairingTimer = null;
+          }
+
           console.log(
             "WhatsApp berjaya disambungkan."
           );
         }
 
-        // ------------------------------------------
-        // SAMBUNGAN DITUTUP
-        // ------------------------------------------
-
         if (connection === "close") {
-
           isConnected = false;
+
+          if (pairingTimer) {
+            clearTimeout(pairingTimer);
+            pairingTimer = null;
+          }
 
           if (sock === socket) {
             sock = null;
           }
 
+          const err = lastDisconnect?.error;
           const statusCode =
-            lastDisconnect?.error?.output?.statusCode;
+            err?.output?.statusCode;
 
           const shouldReconnect =
             statusCode !== DisconnectReason.loggedOut;
@@ -293,11 +317,26 @@ async function startBot() {
             shouldReconnect
           );
 
+          if (err) {
+            console.error(
+              "Butiran ralat sambungan:",
+              err.message || err
+            );
+          }
+
+          if (statusCode === 405) {
+            console.warn(
+              "Kod 405 dikesan (sering berkaitan penolakan handshake/pairing, versi klien, atau IP pelayan). Menunggu lebih lama sebelum mencuba semula..."
+            );
+          }
+
           if (shouldReconnect && !stopping) {
-            scheduleReconnect();
+            const backoffDelay =
+              statusCode === 405 ? 30000 : null;
+            scheduleReconnect(backoffDelay);
           } else {
             console.error(
-              "WhatsApp telah log keluar. Pairing semula diperlukan."
+              "WhatsApp telah log keluar. Bersihkan folder sesi dan pair semula diperlukan."
             );
           }
         }
@@ -309,26 +348,35 @@ async function startBot() {
     // ----------------------------------------------
 
     if (!state.creds.registered) {
-
       if (!PHONE_NUMBER) {
         console.error(
           "WHATSAPP_PHONE_NUMBER belum ditetapkan di Render."
         );
+      } else if (PHONE_NUMBER.length < 10) {
+        console.error(
+          "WHATSAPP_PHONE_NUMBER tidak sah. Masukkan nombor penuh dengan kod negara (contoh: 60123456789)."
+        );
       } else {
+        if (pairingTimer) {
+          clearTimeout(pairingTimer);
+        }
 
-        setTimeout(async () => {
+        pairingTimer = setTimeout(async () => {
+          pairingTimer = null;
+
+          if (
+            stopping ||
+            isConnected ||
+            state.creds.registered ||
+            pairingRequestedForSocket ||
+            sock !== socket
+          ) {
+            return;
+          }
+
+          pairingRequestedForSocket = true;
 
           try {
-
-            if (
-              stopping ||
-              isConnected ||
-              state.creds.registered ||
-              sock !== socket
-            ) {
-              return;
-            }
-
             console.log(
               "Meminta WhatsApp Pairing Code..."
             );
@@ -346,26 +394,20 @@ async function startBot() {
             console.log(
               "Buka WhatsApp > Linked Devices > Link a device > Link with phone number."
             );
-
           } catch (error) {
-
             console.error(
               "Gagal mendapatkan Pairing Code:",
               error.message
             );
-
           }
-
         }, 5000);
       }
     }
-
   })();
 
   try {
     await connectionPromise;
   } catch (error) {
-
     if (sock) {
       try {
         sock.end(
@@ -384,7 +426,6 @@ async function startBot() {
     );
 
     scheduleReconnect();
-
   } finally {
     connectionPromise = null;
   }
@@ -395,26 +436,23 @@ async function startBot() {
 // --------------------------------------------------
 
 app.get("/", (req, res) => {
-
   res.json({
     service: "Birthday SAPSP WhatsApp API",
     status: "running"
   });
-
 });
 
 app.get("/health", (req, res) => {
-
   res.json({
     status: "ok",
     whatsappConnected: isConnected,
+    reconnectAttempts,
     groupConfigured: Boolean(
       GROUP_JID &&
       GROUP_JID.endsWith("@g.us")
     ),
     apiSecretConfigured: Boolean(API_SECRET)
   });
-
 });
 
 // --------------------------------------------------
@@ -425,9 +463,7 @@ app.get(
   "/groups",
   requireSecret,
   async (req, res) => {
-
     try {
-
       if (!isConnected || !sock) {
         return res.status(503).json({
           success: false,
@@ -460,9 +496,7 @@ app.get(
         total: groupList.length,
         groups: groupList
       });
-
     } catch (error) {
-
       console.error(
         "Gagal mendapatkan senarai kumpulan:",
         error.message
@@ -473,7 +507,6 @@ app.get(
         message:
           "Gagal mendapatkan senarai kumpulan."
       });
-
     }
   }
 );
@@ -486,9 +519,7 @@ app.post(
   "/birthday",
   requireSecret,
   async (req, res) => {
-
     try {
-
       if (!isConnected || !sock) {
         return res.status(503).json({
           success: false,
@@ -532,7 +563,6 @@ app.post(
       // ------------------------------------------
 
       if (posterBase64) {
-
         const cleanBase64 =
           posterBase64.replace(
             /^data:image\/[^;]+;base64,/i,
@@ -572,9 +602,7 @@ app.post(
               "Jenis imej tidak disokong."
           });
         }
-
       } else {
-
         // ----------------------------------------
         // PILIHAN 2: URL POSTER
         // ----------------------------------------
@@ -688,9 +716,7 @@ app.post(
         success: true,
         message: "Poster berjaya dihantar."
       });
-
     } catch (error) {
-
       console.error(
         "Ralat menghantar poster:",
         error.message
@@ -700,7 +726,6 @@ app.post(
         success: false,
         message: "Gagal menghantar poster."
       });
-
     }
   }
 );
@@ -713,7 +738,6 @@ const server = app.listen(
   PORT,
   "0.0.0.0",
   () => {
-
     console.log(
       "Birthday API berjalan pada port",
       PORT
@@ -731,7 +755,6 @@ const server = app.listen(
         error.message
       );
     });
-
   }
 );
 
@@ -740,25 +763,18 @@ const server = app.listen(
 // --------------------------------------------------
 
 async function shutdown() {
-
   if (stopping) return;
 
   stopping = true;
   isConnected = false;
 
-  console.log(
-    "Menutup Birthday API..."
-  );
+  console.log("Menutup Birthday API...");
 
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
+  clearTimers();
 
   server.close();
 
   if (sock) {
-
     try {
       sock.end(
         new Error("Server sedang ditutup.")
@@ -766,13 +782,12 @@ async function shutdown() {
     } catch {
       // Socket mungkin telah ditutup.
     }
-
   }
 
   sock = null;
   connectionPromise = null;
-
 }
 
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+          
