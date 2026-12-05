@@ -1,22 +1,23 @@
 
 import express from "express";
 import pino from "pino";
+
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestWaWebVersion
+  fetchLatestWaWebVersion,
+  Browsers
 } from "@whiskeysockets/baileys";
 
 import fs from "node:fs/promises";
-import path from "node:path";
+
+// --------------------------------------------------
+// CONFIGURATION
+// --------------------------------------------------
 
 const app = express();
 
 app.use(express.json({ limit: "10mb" }));
-
-// --------------------------------------------------
-// TETAPAN
-// --------------------------------------------------
 
 const PORT = process.env.PORT || 3000;
 
@@ -38,7 +39,7 @@ const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
 const logger = pino({ level: "silent" });
 
 // --------------------------------------------------
-// STATUS GLOBAL
+// GLOBAL STATE
 // --------------------------------------------------
 
 let sock = null;
@@ -47,33 +48,27 @@ let connectionPromise = null;
 let reconnectTimer = null;
 let stopping = false;
 let reconnectAttempts = 0;
+let activeVersion = null;
+let activePairingRequest = false;
 
 // --------------------------------------------------
-// UTILITI
+// UTILITIES
 // --------------------------------------------------
 
-const delay = ms =>
-  new Promise(resolve => setTimeout(resolve, ms));
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function isAuthorized(req) {
-  if (!API_SECRET) {
-    console.error(
-      "BIRTHDAY_API_SECRET belum ditetapkan di Render."
-    );
-    return false;
-  }
-
-  const headerSecret = req.get("x-api-secret");
-  const bodySecret = req.body?.secret;
+  if (!API_SECRET) return false;
 
   const supplied =
-    typeof headerSecret === "string"
-      ? headerSecret
-      : typeof bodySecret === "string"
-        ? bodySecret
-        : "";
+    req.get("x-api-secret") ||
+    req.body?.secret ||
+    "";
 
   return (
+    typeof supplied === "string" &&
     supplied.length > 0 &&
     supplied === API_SECRET
   );
@@ -90,49 +85,92 @@ function requireSecret(req, res, next) {
   next();
 }
 
-function getFileExtension(contentType = "") {
-  const type = contentType
-    .split(";")[0]
-    .trim()
-    .toLowerCase();
+function getImageMimeType(type = "") {
+  return type.split(";")[0].trim().toLowerCase();
+}
 
-  if (type === "image/png") return ".png";
-  if (type === "image/webp") return ".webp";
+function getFileExtension(type = "") {
+  const mime = getImageMimeType(type);
 
-  if (
-    type === "image/jpeg" ||
-    type === "image/jpg"
-  ) {
-    return ".jpg";
-  }
+  if (mime === "image/png") return ".png";
+  if (mime === "image/webp") return ".webp";
 
   return ".jpg";
 }
 
-function getImageMimeType(contentType = "") {
-  return contentType
-    .split(";")[0]
-    .trim()
-    .toLowerCase();
+// --------------------------------------------------
+// GET LIVE WHATSAPP WEB VERSION
+// --------------------------------------------------
+
+async function getWhatsAppVersion() {
+  console.log(
+    "Mengambil versi LIVE WhatsApp Web..."
+  );
+
+  const result =
+    await fetchLatestWaWebVersion({});
+
+  console.log(
+    "Maklumat versi WhatsApp:",
+    JSON.stringify(result)
+  );
+
+  const version = result?.version;
+
+  if (
+    !Array.isArray(version) ||
+    version.length !== 3 ||
+    !version.every(
+      value =>
+        Number.isInteger(value) && value > 0
+    )
+  ) {
+    throw new Error(
+      "Versi LIVE WhatsApp Web tidak sah. Sambungan dibatalkan."
+    );
+  }
+
+  if (result.error) {
+    throw new Error(
+      "Gagal mengambil versi LIVE WhatsApp Web: " +
+      result.error.message
+    );
+  }
+
+  console.log(
+    "LIVE WHATSAPP WEB VERSION:",
+    version.join(".")
+  );
+
+  console.log(
+    "Version source: web.whatsapp.com"
+  );
+
+  return version;
 }
 
 // --------------------------------------------------
-// SAMBUNGAN SEMULA
+// RECONNECT MANAGEMENT
 // --------------------------------------------------
 
 function scheduleReconnect() {
-  if (stopping || reconnectTimer) return;
+  if (
+    stopping ||
+    reconnectTimer ||
+    isConnected
+  ) {
+    return;
+  }
 
   reconnectAttempts++;
 
-  // Jarak percubaan: 10, 20, 40, 60 saat
   const waitTime = Math.min(
     10000 * Math.pow(2, reconnectAttempts - 1),
     60000
   );
 
   console.log(
-    `WhatsApp akan cuba sambung semula dalam ${waitTime / 1000} saat.`
+    `Percubaan sambungan semula dalam ${waitTime / 1000} saat.`
   );
 
   reconnectTimer = setTimeout(async () => {
@@ -144,7 +182,7 @@ function scheduleReconnect() {
       await startBot();
     } catch (error) {
       console.error(
-        "Gagal menyambung semula:",
+        "Reconnect error:",
         error.message
       );
 
@@ -154,70 +192,56 @@ function scheduleReconnect() {
 }
 
 // --------------------------------------------------
-// SAMBUNGAN WHATSAPP
+// START WHATSAPP BOT
 // --------------------------------------------------
 
 async function startBot() {
   if (stopping) return;
 
-  // Elakkan sambungan berganda
   if (isConnected && sock) return;
 
-  if (sock || connectionPromise) {
+  if (connectionPromise) {
     return connectionPromise;
   }
+
+  if (sock) return;
 
   connectionPromise = (async () => {
 
     console.log(
-      "Memulakan sambungan WhatsApp..."
+      "================================="
     );
 
-    await fs.mkdir(
-      AUTH_DIR,
-      { recursive: true }
+    console.log(
+      "MEMULAKAN WHATSAPP SAPSP BOT"
     );
+
+    console.log(
+      "================================="
+    );
+
+    await fs.mkdir(AUTH_DIR, {
+      recursive: true
+    });
 
     const { state, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
-    // ----------------------------------------------
-    // DAPATKAN VERSI WHATSAPP WEB TERKINI
-    // ----------------------------------------------
+    // Get current live WhatsApp Web version.
+    const version = await getWhatsAppVersion();
 
-    console.log(
-      "Menyemak versi WhatsApp Web..."
-    );
+    if (stopping) return;
 
-    const waVersion =
-      await fetchLatestWaWebVersion();
+    activeVersion = version.join(".");
 
-    const version = waVersion?.version;
-
-    if (
-      !Array.isArray(version) ||
-      version.length !== 3 ||
-      !version.every(Number.isInteger)
-    ) {
-      throw new Error(
-        "Versi WhatsApp Web tidak sah."
-      );
-    }
-
-    console.log(
-      "Versi WhatsApp Web:",
-      version.join(".")
-    );
-
-    // ----------------------------------------------
-    // BINA SOCKET
-    // ----------------------------------------------
-
+    // Create WhatsApp socket.
     const socket = makeWASocket({
       version,
       auth: state,
       logger,
+      browser: Browsers.macOS("Chrome"),
       markOnlineOnConnect: false,
+      printQRInTerminal: false,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 15000
@@ -231,7 +255,7 @@ async function startBot() {
     );
 
     // ----------------------------------------------
-    // STATUS SAMBUNGAN
+    // CONNECTION UPDATE
     // ----------------------------------------------
 
     socket.ev.on(
@@ -249,13 +273,10 @@ async function startBot() {
           );
         }
 
-        // ------------------------------------------
-        // BERJAYA DISAMBUNGKAN
-        // ------------------------------------------
-
         if (connection === "open") {
           isConnected = true;
           reconnectAttempts = 0;
+          activePairingRequest = false;
 
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -263,41 +284,73 @@ async function startBot() {
           }
 
           console.log(
-            "WhatsApp berjaya disambungkan."
+            "================================="
+          );
+
+          console.log(
+            "WHATSAPP BERJAYA DISAMBUNGKAN!"
+          );
+
+          console.log(
+            "WhatsApp Web Version:",
+            activeVersion
+          );
+
+          console.log(
+            "================================="
           );
         }
-
-        // ------------------------------------------
-        // SAMBUNGAN DITUTUP
-        // ------------------------------------------
 
         if (connection === "close") {
 
           isConnected = false;
+          activePairingRequest = false;
 
           if (sock === socket) {
             sock = null;
           }
 
+          const error = lastDisconnect?.error;
+
           const statusCode =
-            lastDisconnect?.error?.output?.statusCode;
+            error?.output?.statusCode;
+
+          console.error(
+            "WHATSAPP CONNECTION CLOSED"
+          );
+
+          console.error(
+            "Status Code:",
+            statusCode
+          );
+
+          console.error(
+            "Error Message:",
+            error?.message
+          );
+
+          console.error(
+            "Disconnect Details:",
+            error
+          );
 
           const shouldReconnect =
-            statusCode !== DisconnectReason.loggedOut;
+            statusCode !==
+            DisconnectReason.loggedOut;
 
-          console.log(
-            "Sambungan WhatsApp ditutup.",
-            "Kod:",
-            statusCode,
-            "Sambung semula:",
-            shouldReconnect
-          );
+          if (
+            statusCode === 405
+          ) {
+            console.error(
+              "405 CLIENT_TOO_OLD: WhatsApp menolak versi client."
+            );
+          }
 
           if (shouldReconnect && !stopping) {
             scheduleReconnect();
           } else {
             console.error(
-              "WhatsApp telah log keluar. Pairing semula diperlukan."
+              "Sesi WhatsApp telah log keluar. Pairing semula diperlukan."
             );
           }
         }
@@ -312,22 +365,25 @@ async function startBot() {
 
       if (!PHONE_NUMBER) {
         console.error(
-          "WHATSAPP_PHONE_NUMBER belum ditetapkan di Render."
+          "WHATSAPP_PHONE_NUMBER belum ditetapkan."
         );
       } else {
 
         setTimeout(async () => {
 
-          try {
+          if (
+            stopping ||
+            isConnected ||
+            state.creds.registered ||
+            sock !== socket ||
+            activePairingRequest
+          ) {
+            return;
+          }
 
-            if (
-              stopping ||
-              isConnected ||
-              state.creds.registered ||
-              sock !== socket
-            ) {
-              return;
-            }
+          activePairingRequest = true;
+
+          try {
 
             console.log(
               "Meminta WhatsApp Pairing Code..."
@@ -350,10 +406,12 @@ async function startBot() {
           } catch (error) {
 
             console.error(
-              "Gagal mendapatkan Pairing Code:",
+              "Pairing Code Error:",
               error.message
             );
 
+          } finally {
+            activePairingRequest = false;
           }
 
         }, 5000);
@@ -366,22 +424,20 @@ async function startBot() {
     await connectionPromise;
   } catch (error) {
 
+    console.error(
+      "WHATSAPP START ERROR:",
+      error.message
+    );
+
     if (sock) {
       try {
         sock.end(
-          new Error("Sambungan gagal dimulakan.")
+          new Error("WhatsApp startup failed.")
         );
-      } catch {
-        // Abaikan jika socket sudah ditutup.
-      }
-
-      sock = null;
+      } catch {}
     }
 
-    console.error(
-      "Ralat memulakan WhatsApp:",
-      error.message
-    );
+    sock = null;
 
     scheduleReconnect();
 
@@ -391,23 +447,26 @@ async function startBot() {
 }
 
 // --------------------------------------------------
-// STATUS API
+// HOME API
 // --------------------------------------------------
 
 app.get("/", (req, res) => {
-
   res.json({
     service: "Birthday SAPSP WhatsApp API",
     status: "running"
   });
-
 });
+
+// --------------------------------------------------
+// HEALTH API
+// --------------------------------------------------
 
 app.get("/health", (req, res) => {
 
   res.json({
     status: "ok",
     whatsappConnected: isConnected,
+    whatsappVersion: activeVersion,
     groupConfigured: Boolean(
       GROUP_JID &&
       GROUP_JID.endsWith("@g.us")
@@ -418,7 +477,7 @@ app.get("/health", (req, res) => {
 });
 
 // --------------------------------------------------
-// SENARAI GROUP WHATSAPP
+// WHATSAPP GROUP LIST
 // --------------------------------------------------
 
 app.get(
@@ -439,21 +498,17 @@ app.get(
       const groups =
         await sock.groupFetchAllParticipating();
 
-      const groupList = Object.values(groups)
-        .map(group => ({
-          name: group.subject,
-          id: group.id,
-          participants:
-            group.participants?.length || 0
-        }))
-        .sort((a, b) =>
-          a.name.localeCompare(b.name)
-        );
-
-      console.log(
-        "Jumlah kumpulan WhatsApp:",
-        groupList.length
-      );
+      const groupList =
+        Object.values(groups)
+          .map(group => ({
+            name: group.subject,
+            id: group.id,
+            participants:
+              group.participants?.length || 0
+          }))
+          .sort((a, b) =>
+            a.name.localeCompare(b.name)
+          );
 
       return res.json({
         success: true,
@@ -464,7 +519,7 @@ app.get(
     } catch (error) {
 
       console.error(
-        "Gagal mendapatkan senarai kumpulan:",
+        "Group fetch error:",
         error.message
       );
 
@@ -473,13 +528,12 @@ app.get(
         message:
           "Gagal mendapatkan senarai kumpulan."
       });
-
     }
   }
 );
 
 // --------------------------------------------------
-// HANTAR POSTER HARI LAHIR
+// BIRTHDAY POSTER API
 // --------------------------------------------------
 
 app.post(
@@ -523,12 +577,11 @@ app.post(
       }
 
       let imageBuffer;
-
       let contentType =
         mimeType || "image/jpeg";
 
       // ------------------------------------------
-      // PILIHAN 1: BASE64
+      // BASE64 IMAGE
       // ------------------------------------------
 
       if (posterBase64) {
@@ -555,28 +608,13 @@ app.post(
           });
         }
 
-        const allowedTypes = [
-          "image/jpeg",
-          "image/jpg",
-          "image/png",
-          "image/webp"
-        ];
-
         contentType =
           getImageMimeType(contentType);
-
-        if (!allowedTypes.includes(contentType)) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Jenis imej tidak disokong."
-          });
-        }
 
       } else {
 
         // ----------------------------------------
-        // PILIHAN 2: URL POSTER
+        // DOWNLOAD IMAGE FROM URL
         // ----------------------------------------
 
         let parsedUrl;
@@ -622,21 +660,6 @@ app.post(
           response.headers.get("content-type") || ""
         );
 
-        const allowedTypes = [
-          "image/jpeg",
-          "image/jpg",
-          "image/png",
-          "image/webp"
-        ];
-
-        if (!allowedTypes.includes(contentType)) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "URL tidak memulangkan jenis imej yang disokong."
-          });
-        }
-
         const declaredLength = Number(
           response.headers.get("content-length") || 0
         );
@@ -653,21 +676,36 @@ app.post(
           await response.arrayBuffer();
 
         imageBuffer = Buffer.from(arrayBuffer);
+      }
 
-        if (
-          imageBuffer.length === 0 ||
-          imageBuffer.length > MAX_IMAGE_SIZE
-        ) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Saiz poster kosong atau melebihi 8 MB."
-          });
-        }
+      const allowedTypes = [
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/webp"
+      ];
+
+      if (!allowedTypes.includes(contentType)) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Jenis imej tidak disokong."
+        });
+      }
+
+      if (
+        imageBuffer.length === 0 ||
+        imageBuffer.length > MAX_IMAGE_SIZE
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Saiz poster kosong atau melebihi 8 MB."
+        });
       }
 
       // ------------------------------------------
-      // HANTAR POSTER KE GROUP
+      // SEND POSTER TO GROUP
       // ------------------------------------------
 
       await sock.sendMessage(
@@ -692,7 +730,7 @@ app.post(
     } catch (error) {
 
       console.error(
-        "Ralat menghantar poster:",
+        "Birthday API error:",
         error.message
       );
 
@@ -706,7 +744,7 @@ app.post(
 );
 
 // --------------------------------------------------
-// MULAKAN SERVER
+// START EXPRESS SERVER
 // --------------------------------------------------
 
 const server = app.listen(
@@ -719,15 +757,14 @@ const server = app.listen(
       PORT
     );
 
-    if (!API_SECRET) {
-      console.error(
-        "AMARAN: BIRTHDAY_API_SECRET belum ditetapkan."
-      );
-    }
+    console.log(
+      "API Secret:",
+      API_SECRET ? "Configured" : "MISSING"
+    );
 
     startBot().catch(error => {
       console.error(
-        "Gagal memulakan WhatsApp:",
+        "Bot startup error:",
         error.message
       );
     });
@@ -736,7 +773,7 @@ const server = app.listen(
 );
 
 // --------------------------------------------------
-// PENUTUPAN SERVER
+// GRACEFUL SHUTDOWN
 // --------------------------------------------------
 
 async function shutdown() {
@@ -758,20 +795,15 @@ async function shutdown() {
   server.close();
 
   if (sock) {
-
     try {
       sock.end(
         new Error("Server sedang ditutup.")
       );
-    } catch {
-      // Socket mungkin telah ditutup.
-    }
-
+    } catch {}
   }
 
   sock = null;
   connectionPromise = null;
-
 }
 
 process.on("SIGTERM", shutdown);
