@@ -3,8 +3,10 @@ import express from "express";
 import pino from "pino";
 import makeWASocket, {
   useMultiFileAuthState,
-  DisconnectReason
+  DisconnectReason,
+  fetchLatestWaWebVersion
 } from "@whiskeysockets/baileys";
+
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -12,7 +14,12 @@ const app = express();
 
 app.use(express.json({ limit: "10mb" }));
 
+// --------------------------------------------------
+// TETAPAN
+// --------------------------------------------------
+
 const PORT = process.env.PORT || 3000;
+
 const AUTH_DIR =
   process.env.AUTH_DIR || "./auth_info_baileys";
 
@@ -28,10 +35,18 @@ const PHONE_NUMBER =
 
 const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
 
+const logger = pino({ level: "silent" });
+
+// --------------------------------------------------
+// STATUS GLOBAL
+// --------------------------------------------------
+
 let sock = null;
 let isConnected = false;
 let connectionPromise = null;
+let reconnectTimer = null;
 let stopping = false;
+let reconnectAttempts = 0;
 
 // --------------------------------------------------
 // UTILITI
@@ -83,7 +98,11 @@ function getFileExtension(contentType = "") {
 
   if (type === "image/png") return ".png";
   if (type === "image/webp") return ".webp";
-  if (type === "image/jpeg" || type === "image/jpg") {
+
+  if (
+    type === "image/jpeg" ||
+    type === "image/jpg"
+  ) {
     return ".jpg";
   }
 
@@ -98,100 +117,209 @@ function getImageMimeType(contentType = "") {
 }
 
 // --------------------------------------------------
+// SAMBUNGAN SEMULA
+// --------------------------------------------------
+
+function scheduleReconnect() {
+  if (stopping || reconnectTimer) return;
+
+  reconnectAttempts++;
+
+  // Jarak percubaan: 10, 20, 40, 60 saat
+  const waitTime = Math.min(
+    10000 * Math.pow(2, reconnectAttempts - 1),
+    60000
+  );
+
+  console.log(
+    `WhatsApp akan cuba sambung semula dalam ${waitTime / 1000} saat.`
+  );
+
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+
+    if (stopping || isConnected || sock) return;
+
+    try {
+      await startBot();
+    } catch (error) {
+      console.error(
+        "Gagal menyambung semula:",
+        error.message
+      );
+
+      scheduleReconnect();
+    }
+  }, waitTime);
+}
+
+// --------------------------------------------------
 // SAMBUNGAN WHATSAPP
 // --------------------------------------------------
 
 async function startBot() {
   if (stopping) return;
 
-  if (connectionPromise) {
+  // Elakkan sambungan berganda
+  if (isConnected && sock) return;
+
+  if (sock || connectionPromise) {
     return connectionPromise;
   }
 
   connectionPromise = (async () => {
+
+    console.log(
+      "Memulakan sambungan WhatsApp..."
+    );
+
     await fs.mkdir(
-      path.dirname(path.resolve(AUTH_DIR)),
+      AUTH_DIR,
       { recursive: true }
     );
 
     const { state, saveCreds } =
       await useMultiFileAuthState(AUTH_DIR);
 
+    // ----------------------------------------------
+    // DAPATKAN VERSI WHATSAPP WEB TERKINI
+    // ----------------------------------------------
+
+    console.log(
+      "Menyemak versi WhatsApp Web..."
+    );
+
+    const waVersion =
+      await fetchLatestWaWebVersion();
+
+    const version = waVersion?.version;
+
+    if (
+      !Array.isArray(version) ||
+      version.length !== 3 ||
+      !version.every(Number.isInteger)
+    ) {
+      throw new Error(
+        "Versi WhatsApp Web tidak sah."
+      );
+    }
+
+    console.log(
+      "Versi WhatsApp Web:",
+      version.join(".")
+    );
+
+    // ----------------------------------------------
+    // BINA SOCKET
+    // ----------------------------------------------
+
     const socket = makeWASocket({
+      version,
       auth: state,
-      logger: pino({ level: "silent" }),
+      logger,
       markOnlineOnConnect: false,
-      printQRInTerminal: false,
-      connectTimeoutMs: 60000
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 15000
     });
 
     sock = socket;
-    socket.ev.on("creds.update", saveCreds);
 
-    socket.ev.on("connection.update", async update => {
-      const { connection, lastDisconnect } = update;
+    socket.ev.on(
+      "creds.update",
+      saveCreds
+    );
 
-      if (connection === "connecting") {
-        console.log(
-          "Sedang menyambung ke WhatsApp..."
-        );
-      }
+    // ----------------------------------------------
+    // STATUS SAMBUNGAN
+    // ----------------------------------------------
 
-      if (connection === "open") {
-        isConnected = true;
-        console.log(
-          "WhatsApp berjaya disambungkan."
-        );
-      }
+    socket.ev.on(
+      "connection.update",
+      async update => {
 
-      if (connection === "close") {
-        isConnected = false;
+        const {
+          connection,
+          lastDisconnect
+        } = update;
 
-        if (sock === socket) {
-          sock = null;
-        }
-
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
-        const shouldReconnect =
-          statusCode !== DisconnectReason.loggedOut;
-
-        console.log(
-          "Sambungan WhatsApp ditutup. Kod:",
-          statusCode,
-          "Sambung semula:",
-          shouldReconnect
-        );
-
-        connectionPromise = null;
-
-        if (shouldReconnect && !stopping) {
-          setTimeout(() => {
-            startBot().catch(error => {
-              console.error(
-                "Gagal menyambung semula WhatsApp:",
-                error.message
-              );
-            });
-          }, 3000);
-        } else if (!shouldReconnect) {
-          console.error(
-            "Sesi WhatsApp telah log keluar. Pairing semula diperlukan."
+        if (connection === "connecting") {
+          console.log(
+            "Sedang menyambung ke WhatsApp..."
           );
         }
-      }
-    });
 
-    // Pairing code untuk sesi WhatsApp baharu
+        // ------------------------------------------
+        // BERJAYA DISAMBUNGKAN
+        // ------------------------------------------
+
+        if (connection === "open") {
+          isConnected = true;
+          reconnectAttempts = 0;
+
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+
+          console.log(
+            "WhatsApp berjaya disambungkan."
+          );
+        }
+
+        // ------------------------------------------
+        // SAMBUNGAN DITUTUP
+        // ------------------------------------------
+
+        if (connection === "close") {
+
+          isConnected = false;
+
+          if (sock === socket) {
+            sock = null;
+          }
+
+          const statusCode =
+            lastDisconnect?.error?.output?.statusCode;
+
+          const shouldReconnect =
+            statusCode !== DisconnectReason.loggedOut;
+
+          console.log(
+            "Sambungan WhatsApp ditutup.",
+            "Kod:",
+            statusCode,
+            "Sambung semula:",
+            shouldReconnect
+          );
+
+          if (shouldReconnect && !stopping) {
+            scheduleReconnect();
+          } else {
+            console.error(
+              "WhatsApp telah log keluar. Pairing semula diperlukan."
+            );
+          }
+        }
+      }
+    );
+
+    // ----------------------------------------------
+    // PAIRING CODE
+    // ----------------------------------------------
+
     if (!state.creds.registered) {
+
       if (!PHONE_NUMBER) {
         console.error(
           "WHATSAPP_PHONE_NUMBER belum ditetapkan di Render."
         );
       } else {
+
         setTimeout(async () => {
+
           try {
+
             if (
               stopping ||
               isConnected ||
@@ -202,7 +330,7 @@ async function startBot() {
             }
 
             console.log(
-              "Meminta WhatsApp Pairing Code."
+              "Meminta WhatsApp Pairing Code..."
             );
 
             const code =
@@ -218,22 +346,47 @@ async function startBot() {
             console.log(
               "Buka WhatsApp > Linked Devices > Link a device > Link with phone number."
             );
+
           } catch (error) {
+
             console.error(
               "Gagal mendapatkan Pairing Code:",
               error.message
             );
+
           }
-        }, 4000);
+
+        }, 5000);
       }
     }
+
   })();
 
   try {
     await connectionPromise;
   } catch (error) {
+
+    if (sock) {
+      try {
+        sock.end(
+          new Error("Sambungan gagal dimulakan.")
+        );
+      } catch {
+        // Abaikan jika socket sudah ditutup.
+      }
+
+      sock = null;
+    }
+
+    console.error(
+      "Ralat memulakan WhatsApp:",
+      error.message
+    );
+
+    scheduleReconnect();
+
+  } finally {
     connectionPromise = null;
-    throw error;
   }
 }
 
@@ -242,74 +395,88 @@ async function startBot() {
 // --------------------------------------------------
 
 app.get("/", (req, res) => {
+
   res.json({
     service: "Birthday SAPSP WhatsApp API",
     status: "running"
   });
+
 });
 
 app.get("/health", (req, res) => {
+
   res.json({
     status: "ok",
     whatsappConnected: isConnected,
     groupConfigured: Boolean(
-      GROUP_JID && GROUP_JID.endsWith("@g.us")
+      GROUP_JID &&
+      GROUP_JID.endsWith("@g.us")
     ),
     apiSecretConfigured: Boolean(API_SECRET)
   });
+
 });
 
 // --------------------------------------------------
 // SENARAI GROUP WHATSAPP
 // --------------------------------------------------
 
-app.get("/groups", requireSecret, async (req, res) => {
-  try {
-    if (!isConnected || !sock) {
-      return res.status(503).json({
-        success: false,
-        whatsappConnected: false,
-        message: "WhatsApp belum bersambung."
-      });
-    }
+app.get(
+  "/groups",
+  requireSecret,
+  async (req, res) => {
 
-    const groups =
-      await sock.groupFetchAllParticipating();
+    try {
 
-    const groupList = Object.values(groups)
-      .map(group => ({
-        name: group.subject,
-        id: group.id,
-        participants:
-          group.participants?.length || 0
-      }))
-      .sort((a, b) =>
-        a.name.localeCompare(b.name)
+      if (!isConnected || !sock) {
+        return res.status(503).json({
+          success: false,
+          whatsappConnected: false,
+          message: "WhatsApp belum bersambung."
+        });
+      }
+
+      const groups =
+        await sock.groupFetchAllParticipating();
+
+      const groupList = Object.values(groups)
+        .map(group => ({
+          name: group.subject,
+          id: group.id,
+          participants:
+            group.participants?.length || 0
+        }))
+        .sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+
+      console.log(
+        "Jumlah kumpulan WhatsApp:",
+        groupList.length
       );
 
-    console.log(
-      "Jumlah kumpulan WhatsApp:",
-      groupList.length
-    );
+      return res.json({
+        success: true,
+        total: groupList.length,
+        groups: groupList
+      });
 
-    return res.json({
-      success: true,
-      total: groupList.length,
-      groups: groupList
-    });
-  } catch (error) {
-    console.error(
-      "Gagal mendapatkan senarai kumpulan:",
-      error.message
-    );
+    } catch (error) {
 
-    return res.status(500).json({
-      success: false,
-      message:
-        "Gagal mendapatkan senarai kumpulan."
-    });
+      console.error(
+        "Gagal mendapatkan senarai kumpulan:",
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message:
+          "Gagal mendapatkan senarai kumpulan."
+      });
+
+    }
   }
-});
+);
 
 // --------------------------------------------------
 // HANTAR POSTER HARI LAHIR
@@ -319,7 +486,9 @@ app.post(
   "/birthday",
   requireSecret,
   async (req, res) => {
+
     try {
+
       if (!isConnected || !sock) {
         return res.status(503).json({
           success: false,
@@ -354,15 +523,21 @@ app.post(
       }
 
       let imageBuffer;
+
       let contentType =
         mimeType || "image/jpeg";
 
-      // Pilihan 1: imej dalam Base64
+      // ------------------------------------------
+      // PILIHAN 1: BASE64
+      // ------------------------------------------
+
       if (posterBase64) {
-        const cleanBase64 = posterBase64.replace(
-          /^data:image\/[^;]+;base64,/i,
-          ""
-        );
+
+        const cleanBase64 =
+          posterBase64.replace(
+            /^data:image\/[^;]+;base64,/i,
+            ""
+          );
 
         imageBuffer = Buffer.from(
           cleanBase64,
@@ -397,8 +572,13 @@ app.post(
               "Jenis imej tidak disokong."
           });
         }
+
       } else {
-        // Pilihan 2: muat turun imej daripada URL
+
+        // ----------------------------------------
+        // PILIHAN 2: URL POSTER
+        // ----------------------------------------
+
         let parsedUrl;
 
         try {
@@ -422,10 +602,13 @@ app.post(
           });
         }
 
-        const response = await fetch(posterUrl, {
-          redirect: "error",
-          signal: AbortSignal.timeout(20000)
-        });
+        const response = await fetch(
+          posterUrl,
+          {
+            redirect: "error",
+            signal: AbortSignal.timeout(20000)
+          }
+        );
 
         if (!response.ok) {
           return res.status(400).json({
@@ -458,9 +641,7 @@ app.post(
           response.headers.get("content-length") || 0
         );
 
-        if (
-          declaredLength > MAX_IMAGE_SIZE
-        ) {
+        if (declaredLength > MAX_IMAGE_SIZE) {
           return res.status(400).json({
             success: false,
             message:
@@ -485,13 +666,19 @@ app.post(
         }
       }
 
-      // Hantar poster sahaja, tanpa caption
-      await sock.sendMessage(GROUP_JID, {
-        image: imageBuffer,
-        mimetype: contentType,
-        fileName:
-          `Birthday_SAPSP${getFileExtension(contentType)}`
-      });
+      // ------------------------------------------
+      // HANTAR POSTER KE GROUP
+      // ------------------------------------------
+
+      await sock.sendMessage(
+        GROUP_JID,
+        {
+          image: imageBuffer,
+          mimetype: contentType,
+          fileName:
+            `Birthday_SAPSP${getFileExtension(contentType)}`
+        }
+      );
 
       console.log(
         "Poster hari lahir berjaya dihantar."
@@ -501,7 +688,9 @@ app.post(
         success: true,
         message: "Poster berjaya dihantar."
       });
+
     } catch (error) {
+
       console.error(
         "Ralat menghantar poster:",
         error.message
@@ -511,6 +700,7 @@ app.post(
         success: false,
         message: "Gagal menghantar poster."
       });
+
     }
   }
 );
@@ -519,38 +709,56 @@ app.post(
 // MULAKAN SERVER
 // --------------------------------------------------
 
-const server = app.listen(PORT, "0.0.0.0", () => {
-  console.log(
-    "Birthday API berjalan pada port",
-    PORT
-  );
+const server = app.listen(
+  PORT,
+  "0.0.0.0",
+  () => {
 
-  if (!API_SECRET) {
-    console.error(
-      "AMARAN: BIRTHDAY_API_SECRET belum ditetapkan."
+    console.log(
+      "Birthday API berjalan pada port",
+      PORT
     );
+
+    if (!API_SECRET) {
+      console.error(
+        "AMARAN: BIRTHDAY_API_SECRET belum ditetapkan."
+      );
+    }
+
+    startBot().catch(error => {
+      console.error(
+        "Gagal memulakan WhatsApp:",
+        error.message
+      );
+    });
+
   }
+);
 
-  startBot().catch(error => {
-    console.error(
-      "Gagal memulakan WhatsApp:",
-      error.message
-    );
-  });
-});
+// --------------------------------------------------
+// PENUTUPAN SERVER
+// --------------------------------------------------
 
-// Penutupan yang teratur
 async function shutdown() {
+
   if (stopping) return;
 
   stopping = true;
   isConnected = false;
 
-  console.log("Menutup Birthday API...");
+  console.log(
+    "Menutup Birthday API..."
+  );
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
   server.close();
 
   if (sock) {
+
     try {
       sock.end(
         new Error("Server sedang ditutup.")
@@ -558,10 +766,12 @@ async function shutdown() {
     } catch {
       // Socket mungkin telah ditutup.
     }
+
   }
 
   sock = null;
   connectionPromise = null;
+
 }
 
 process.on("SIGTERM", shutdown);
