@@ -33,6 +33,16 @@ const PHONE_NUMBER =
   (process.env.WHATSAPP_PHONE_NUMBER || "")
     .replace(/\D/g, "");
 
+// Pilihan override versi manual: "2.3000.1012345678"
+const WA_VERSION_OVERRIDE = (process.env.WA_VERSION || "").trim();
+
+// Secara lalai elak memanggil fetchLatestWaWebVersion() di Render (kerap kena 429)
+const USE_WA_WEB_VERSION =
+  process.env.USE_WA_WEB_VERSION === "true";
+
+const WA_VERSION_CACHE_MS =
+  Number(process.env.WA_VERSION_CACHE_MS) || 6 * 60 * 60 * 1000;
+
 const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
 
 const logger = pino({ level: "silent" });
@@ -47,12 +57,26 @@ let connectionPromise = null;
 let reconnectTimer = null;
 let pairingTimer = null;
 let pairingRequestedForSocket = false;
+let pairingInProgress = false;
 let stopping = false;
 let reconnectAttempts = 0;
+let cachedVersionInfo = null;
 
 // --------------------------------------------------
 // UTILITI
 // --------------------------------------------------
+
+function parseVersionString(raw) {
+  if (!raw) return null;
+  const parts = raw.split(".").map(n => Number(n.trim()));
+  if (
+    parts.length === 3 &&
+    parts.every(n => Number.isInteger(n) && n >= 0)
+  ) {
+    return parts;
+  }
+  return null;
+}
 
 function isAuthorized(req) {
   if (!API_SECRET) {
@@ -128,30 +152,56 @@ function clearTimers() {
 }
 
 async function resolveWaVersion() {
-  try {
-    const waWeb = await fetchLatestWaWebVersion();
-    if (
-      Array.isArray(waWeb?.version) &&
-      waWeb.version.length === 3 &&
-      waWeb.version.every(Number.isInteger)
-    ) {
-      if (waWeb.error) {
-        console.warn(
-          "Amaran fetchLatestWaWebVersion:",
-          waWeb.error.message || waWeb.error
-        );
+  const manualVersion = parseVersionString(WA_VERSION_OVERRIDE);
+  if (manualVersion) {
+    return {
+      version: manualVersion,
+      source: "env:WA_VERSION",
+      isLatest: true
+    };
+  }
+
+  const now = Date.now();
+  if (
+    cachedVersionInfo &&
+    now - cachedVersionInfo.fetchedAt < WA_VERSION_CACHE_MS
+  ) {
+    return {
+      version: cachedVersionInfo.version,
+      source: `${cachedVersionInfo.source}:cached`,
+      isLatest: cachedVersionInfo.isLatest
+    };
+  }
+
+  if (USE_WA_WEB_VERSION) {
+    try {
+      const waWeb = await fetchLatestWaWebVersion();
+      if (
+        Array.isArray(waWeb?.version) &&
+        waWeb.version.length === 3 &&
+        waWeb.version.every(Number.isInteger)
+      ) {
+        if (waWeb.error) {
+          console.warn(
+            "Amaran fetchLatestWaWebVersion:",
+            waWeb.error.message || waWeb.error
+          );
+        }
+        const info = {
+          version: waWeb.version,
+          source: "fetchLatestWaWebVersion",
+          isLatest: Boolean(waWeb.isLatest),
+          fetchedAt: now
+        };
+        cachedVersionInfo = info;
+        return info;
       }
-      return {
-        version: waWeb.version,
-        source: "fetchLatestWaWebVersion",
-        isLatest: waWeb.isLatest
-      };
+    } catch (err) {
+      console.warn(
+        "fetchLatestWaWebVersion gagal, beralih ke fetchLatestBaileysVersion:",
+        err.message
+      );
     }
-  } catch (err) {
-    console.warn(
-      "fetchLatestWaWebVersion gagal, beralih ke fetchLatestBaileysVersion:",
-      err.message
-    );
   }
 
   const baileysVer = await fetchLatestBaileysVersion();
@@ -160,11 +210,14 @@ async function resolveWaVersion() {
     baileysVer.version.length === 3 &&
     baileysVer.version.every(Number.isInteger)
   ) {
-    return {
+    const info = {
       version: baileysVer.version,
       source: "fetchLatestBaileysVersion",
-      isLatest: baileysVer.isLatest
+      isLatest: Boolean(baileysVer.isLatest),
+      fetchedAt: now
     };
+    cachedVersionInfo = info;
+    return info;
   }
 
   throw new Error("Versi WhatsApp Web tidak sah.");
@@ -241,6 +294,7 @@ async function startBot() {
     );
 
     pairingRequestedForSocket = false;
+    pairingInProgress = false;
 
     const socket = makeWASocket({
       version,
@@ -274,6 +328,7 @@ async function startBot() {
         if (connection === "open") {
           isConnected = true;
           reconnectAttempts = 0;
+          pairingInProgress = false;
 
           if (reconnectTimer) {
             clearTimeout(reconnectTimer);
@@ -292,6 +347,7 @@ async function startBot() {
 
         if (connection === "close") {
           isConnected = false;
+          pairingInProgress = false;
 
           if (pairingTimer) {
             clearTimeout(pairingTimer);
@@ -325,6 +381,8 @@ async function startBot() {
           }
 
           if (statusCode === 405) {
+            // Paksa semak semula versi pada percubaan seterusnya jika tiada override
+            cachedVersionInfo = null;
             console.warn(
               "Kod 405 dikesan (sering berkaitan penolakan handshake/pairing, versi klien, atau IP pelayan). Menunggu lebih lama sebelum mencuba semula..."
             );
@@ -332,7 +390,7 @@ async function startBot() {
 
           if (shouldReconnect && !stopping) {
             const backoffDelay =
-              statusCode === 405 ? 30000 : null;
+              statusCode === 405 ? 45000 : null;
             scheduleReconnect(backoffDelay);
           } else {
             console.error(
@@ -369,12 +427,14 @@ async function startBot() {
             isConnected ||
             state.creds.registered ||
             pairingRequestedForSocket ||
+            pairingInProgress ||
             sock !== socket
           ) {
             return;
           }
 
           pairingRequestedForSocket = true;
+          pairingInProgress = true;
 
           try {
             console.log(
@@ -399,6 +459,8 @@ async function startBot() {
               "Gagal mendapatkan Pairing Code:",
               error.message
             );
+          } finally {
+            pairingInProgress = false;
           }
         }, 5000);
       }
@@ -790,4 +852,3 @@ async function shutdown() {
 
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
-          
